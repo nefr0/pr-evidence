@@ -37,6 +37,8 @@ SECTIONS = ("What", "Why", "How", "A/B results", "Architecture before", "Archite
 WRAPPERS = {"rtk", "proxy", "bypass", "command", "exec", "env", "sudo", "time", "nohup"}
 SHELLS = {"sh", "bash", "zsh", "dash"}
 VALIDATOR = Path(__file__).resolve().parent.parent / "tools" / "pr-validation" / "validate.mjs"
+# jsdom load for HTML bodies exceeds 10 s on loaded hosts.
+VALIDATOR_TIMEOUT = 30
 MAX_GIF_BYTES = 10 * 1024 * 1024
 
 
@@ -239,7 +241,7 @@ def validate_body(body, base_dir=None, attached=None, cwd=None, loader=None):
         return missing_sections(body) + REASON
     try:
         result = subprocess.run(
-            ["node", str(VALIDATOR)], input=body, capture_output=True, text=True, timeout=6,
+            ["node", str(VALIDATOR)], input=body, capture_output=True, text=True, timeout=VALIDATOR_TIMEOUT,
         )
     except (OSError, subprocess.SubprocessError):
         return "Blocked: PR validator unavailable or timed out. Fix it before retrying. " + REASON
