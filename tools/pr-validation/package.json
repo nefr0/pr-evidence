@@ -1,0 +1,10 @@
+{
+  "name": "pr-evidence-validation",
+  "private": true,
+  "type": "module",
+  "description": "Markdown structure and rendered architecture evidence validation for agent PR guards.",
+  "dependencies": {
+    "jsdom": "26.1.0",
+    "marked": "18.1.1"
+  }
+}

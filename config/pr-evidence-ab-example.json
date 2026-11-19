@@ -1,0 +1,17 @@
+{
+  "method": "paired-before-after",
+  "scenario": "TODO: the changed behavior being compared.",
+  "protocol": "TODO: shared workload, commands, conditions, samples per arm.",
+  "baseline": "TODO: actual baseline revision or state.",
+  "candidate": "TODO: actual candidate revision or state.",
+  "results": [
+    {
+      "metric": "TODO metric with units",
+      "before": "TODO observation",
+      "after": "TODO observation"
+    }
+  ],
+  "quality": "TODO: shared acceptance checks and outcome in each arm.",
+  "sources": ["TODO: baseline and candidate run records."],
+  "limitations": "TODO: comparison limitations."
+}

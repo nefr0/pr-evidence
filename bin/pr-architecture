@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Render before/after architecture diagrams from JSON specs as HTML and PNG.
+
+Specs describe nested boundaries, icon nodes, and labelled relationships. The HTML
+renderer lays boxes out with CSS flexbox, routes orthogonal arrows in the browser,
+checks for overlaps or clipped text, and captures each diagram with Playwright.
+"""
+
+import argparse
+import base64
+import difflib
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+TOOL = Path(__file__).resolve().parent.parent / "tools" / "pr-architecture"
+MODULES = TOOL / "node_modules"
+STATUSES = {
+    "unchanged": ("Unchanged", "#66758a", "#f6f8fb"),
+    "added": ("Added", "#1f7a3f", "#e8f6ed"),
+    "modified": ("Modified", "#9a6200", "#fff5d9"),
+    "removed": ("Removed", "#b42318", "#fdecec"),
+}
+# Icon tile colors stay clear of the green, amber, and red change palette.
+COLORS = {
+    "blue": "#2563eb", "indigo": "#4f46e5", "purple": "#7c3aed", "pink": "#db2777",
+    "orange": "#ea580c", "teal": "#0d9488", "cyan": "#0891b2", "slate": "#475569",
+}
+BOUNDARIES = {"solid", "dashed", "none"}
+NODE_KEYS = {"id", "label", "tech", "desc", "icon", "color", "status", "step"}
+GROUP_KEYS = {"id", "group", "sub", "icon", "color", "border", "direction", "status", "step", "items"}
+EDGE_KEYS = {"from", "to", "label", "step", "status", "both", "dashed"}
+ROOT_KEYS = {"title", "subtitle", "note", "direction", "items", "edges"}
+
+
+D2_ICONS = TOOL / "d2-icons.txt"
+D2_ICON_HOST = "https://icons.terrastruct.com/"
+D2_ICON_CACHE = Path.home() / ".cache" / "pr-architecture" / "d2-icons"
+
+
+class SpecError(ValueError):
+    pass
+
+
+def lucide_names():
+    icons = MODULES / "lucide-static" / "icons"
+    if not icons.is_dir():
+        raise SpecError(f"icons are not installed; run: npm ci --prefix {TOOL}")
+    return icons
+
+
+def d2_icon(name):
+    """Return SVG bytes for a D2 icon-library path, downloading once into a local cache."""
+    catalog = D2_ICONS.read_text(encoding="utf-8").splitlines()
+    if name not in catalog:
+        close = difflib.get_close_matches(name, catalog, n=4, cutoff=0.5)
+        hint = f"; close matches: {', '.join(close)}" if close else f"; browse {D2_ICON_HOST} or {D2_ICONS}"
+        raise SpecError(f"unknown D2 icon {name!r}{hint}")
+    cached = D2_ICON_CACHE / f"{quote(name, safe='')}.svg"
+    if cached.is_file():
+        return cached.read_bytes()
+    request = Request(D2_ICON_HOST + quote(name + ".svg", safe=""), headers={"User-Agent": "pr-architecture"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            data = response.read(2 * 1024 * 1024 + 1)
+    except OSError as error:
+        raise SpecError(f"could not download D2 icon {name!r}: {error}") from error
+    if len(data) > 2 * 1024 * 1024 or b"<svg" not in data[:4096]:
+        raise SpecError(f"D2 icon {name!r} did not download as an SVG")
+    D2_ICON_CACHE.mkdir(parents=True, exist_ok=True)
+    cached.write_bytes(data)
+    return data
+
+
+def icon_markup(name, base):
+    """Inline a Lucide glyph by name, a D2 library icon (d2:path), or a local SVG/PNG file as an image."""
+    if not isinstance(name, str) or not name:
+        raise SpecError("icon must be a Lucide icon name, d2:<library path>, or a local .svg/.png path")
+    if name.startswith("d2:"):
+        data = base64.b64encode(d2_icon(name[3:])).decode("ascii")
+        return f'<img class="glyph" src="data:image/svg+xml;base64,{data}" alt="">', True
+    if name.endswith((".svg", ".png")):
+        path = (base / name).resolve()
+        if not path.is_file():
+            raise SpecError(f"icon file does not exist: {path}")
+        kind = "svg+xml" if path.suffix == ".svg" else "png"
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f'<img class="glyph" src="data:image/{kind};base64,{data}" alt="">', True
+    icons = lucide_names()
+    path = icons / f"{name}.svg"
+    if not path.is_file():
+        close = difflib.get_close_matches(name, [p.stem for p in icons.glob("*.svg")], n=4)
+        hint = f"; close matches: {', '.join(close)}" if close else "; browse https://lucide.dev/icons"
+        raise SpecError(f"unknown Lucide icon {name!r}{hint}")
+    svg = path.read_text(encoding="utf-8")
+    svg = svg[svg.index("<svg"):].replace('class="lucide', 'aria-hidden="true" class="glyph lucide', 1)
+    return svg, False
+
+
+def check_keys(item, allowed, where):
+    unknown = set(item) - allowed
+    if unknown:
+        raise SpecError(f"{where}: unknown keys {sorted(unknown)}; allowed: {sorted(allowed)}")
+
+
+def check_status(item, where):
+    status = item.get("status", "unchanged")
+    if status not in STATUSES:
+        raise SpecError(f"{where}: status must be one of {sorted(STATUSES)}")
+    return status
+
+
+def check_step(item, where):
+    step = item.get("step")
+    if step is not None and (not isinstance(step, (int, str)) or isinstance(step, bool) or not str(step).strip()):
+        raise SpecError(f"{where}: step must be a number or short string")
+    return step
+
+
+def check_color(item, where, default):
+    color = item.get("color", default)
+    if color not in COLORS:
+        raise SpecError(f"{where}: color must be one of {sorted(COLORS)}")
+    return COLORS[color]
+
+
+def text(value, where, field, required=False):
+    if value is None and not required:
+        return ""
+    if not isinstance(value, str) or not value.strip():
+        raise SpecError(f"{where}: {field} must be a non-empty string")
+    return html.escape(value.strip())
+
+
+def badge(step):
+    return f'<span class="step">{html.escape(str(step))}</span>' if step is not None else ""
+
+
+def pill(status):
+    if status == "unchanged":
+        return ""
+    return f'<span class="pill">{STATUSES[status][0]}</span>'
+
+
+class Renderer:
+    def __init__(self, base):
+        self.base = base
+        self.ids = set()
+
+    def register(self, identifier, where):
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise SpecError(f"{where}: id must be a non-empty string")
+        if identifier in self.ids:
+            raise SpecError(f"{where}: duplicate id {identifier!r}")
+        self.ids.add(identifier)
+        return html.escape(identifier)
+
+    def item(self, item, where):
+        if not isinstance(item, dict):
+            raise SpecError(f"{where}: each item must be an object")
+        return self.group(item, where) if "group" in item else self.node(item, where)
+
+    def node(self, node, where):
+        check_keys(node, NODE_KEYS, where)
+        identifier = self.register(node.get("id"), where)
+        where = f"node {node['id']!r}"
+        status = check_status(node, where)
+        color = check_color(node, where, "blue")
+        glyph, image = icon_markup(node.get("icon", "box"), self.base)
+        label = text(node.get("label"), where, "label", required=True)
+        tech = text(node.get("tech"), where, "tech")
+        desc = text(node.get("desc"), where, "desc")
+        tile_class = "tile image" if image else "tile"
+        return (
+            f'<div class="node {status}" data-id="{identifier}" style="--accent:{color}">'
+            f'{badge(check_step(node, where))}{pill(status)}'
+            f'<div class="{tile_class}">{glyph}</div>'
+            f'<div class="label">{label}</div>'
+            + (f'<div class="tech">{tech}</div>' if tech else "")
+            + (f'<div class="desc">{desc}</div>' if desc else "")
+            + "</div>"
+        )
+
+    def group(self, group, where):
+        check_keys(group, GROUP_KEYS, where)
+        title = text(group.get("group"), where, "group", required=True)
+        where = f"group {group['group']!r}"
+        identifier = self.register(group["id"], where) if "id" in group else ""
+        status = check_status(group, where)
+        color = check_color(group, where, "slate")
+        border = group.get("border", "dashed")
+        if border not in BOUNDARIES:
+            raise SpecError(f"{where}: border must be one of {sorted(BOUNDARIES)}")
+        direction = self.direction(group, where, "column")
+        sub = text(group.get("sub"), where, "sub")
+        icon = ""
+        if "icon" in group:
+            glyph, image = icon_markup(group["icon"], self.base)
+            icon = f'<span class="{"gicon image" if image else "gicon"}">{glyph}</span>'
+        children = self.items(group.get("items"), where)
+        data = f' data-id="{identifier}"' if identifier else ""
+        return (
+            f'<section class="group {border} {status}{" quiet" if status == "unchanged" else ""}"{data} style="--accent:{color}">'
+            f'<header>{badge(check_step(group, where))}{icon}<span class="gtitle">{title}'
+            + (f'<small>{sub}</small>' if sub else "")
+            + f'</span>{pill(status)}</header>'
+            f'<div class="items {direction}">{children}</div></section>'
+        )
+
+    def direction(self, item, where, default):
+        direction = item.get("direction", default)
+        if direction not in ("row", "column"):
+            raise SpecError(f"{where}: direction must be row or column")
+        return direction
+
+    def items(self, items, where):
+        if not isinstance(items, list) or not items:
+            raise SpecError(f"{where}: items must be a non-empty list")
+        return "".join(self.item(item, f"{where} item {index + 1}") for index, item in enumerate(items))
+
+    def edges(self, edges):
+        if not isinstance(edges, list):
+            raise SpecError("edges must be a list")
+        checked = []
+        for index, edge in enumerate(edges):
+            where = f"edge {index + 1}"
+            if not isinstance(edge, dict):
+                raise SpecError(f"{where}: must be an object")
+            check_keys(edge, EDGE_KEYS, where)
+            for end in ("from", "to"):
+                if edge.get(end) not in self.ids:
+                    raise SpecError(f"{where}: {end} must reference a node or group id, got {edge.get(end)!r}")
+            label = edge.get("label")
+            if label is not None and (not isinstance(label, str) or not label.strip()):
+                raise SpecError(f"{where}: label must be a non-empty string")
+            if label and len(label) > 40:
+                raise SpecError(f"{where}: label must be 40 characters or fewer; move detail to the PR How section")
+            step = check_step(edge, where)
+            checked.append({
+                "from": edge["from"], "to": edge["to"], "label": (label or "").strip(),
+                "step": None if step is None else str(step), "status": check_status(edge, where),
+                "both": bool(edge.get("both")), "dashed": bool(edge.get("dashed")),
+            })
+        return checked
+
+
+def font_faces():
+    files = MODULES / "@fontsource" / "inter" / "files"
+    faces = []
+    for weight in (400, 500, 600, 700):
+        path = files / f"inter-latin-{weight}-normal.woff2"
+        if not path.is_file():
+            raise SpecError(f"Inter font is not installed; run: npm ci --prefix {TOOL}")
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        faces.append(f"@font-face{{font-family:Inter;font-weight:{weight};src:url(data:font/woff2;base64,{data}) format('woff2')}}")
+    return "\n".join(faces)
+
+
+STYLE = """
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #eef1f5; font: 14px/1.35 Inter, system-ui, sans-serif; color: #172033; -webkit-font-smoothing: antialiased; }
+#diagram { position: relative; display: inline-block; margin: 24px; padding: 32px 40px 28px; background: #fff; border-radius: 16px; box-shadow: 0 1px 2px #0f172a14; }
+h1 { margin: 0; font-size: 26px; font-weight: 700; letter-spacing: -.02em; }
+.subtitle { margin: 4px 0 0; color: #526077; font-size: 14px; }
+.note { display: inline-block; margin-top: 10px; padding: 4px 10px; border-radius: 999px; background: #f1f4f8; color: #44526a; font-weight: 600; font-size: 13px; }
+.canvas { position: relative; margin-top: 28px; }
+.items { display: flex; gap: 72px 40px; align-items: center; justify-content: center; }
+.items.row { flex-direction: row; }
+.items.column { flex-direction: column; }
+.canvas > .items.row, .group > .items.row { column-gap: 150px; }
+.group { position: relative; border: 1.5px solid var(--accent); border-radius: 12px; padding: 0 22px 22px; background: color-mix(in srgb, var(--accent) 3%, #fff); }
+.group.dashed { border-style: dashed; }
+.group.none { border-color: transparent; background: transparent; }
+.group > header { display: flex; align-items: center; gap: 8px; min-height: 42px; margin: 0 -10px 12px; padding-top: 4px; font-weight: 700; font-size: 15px; color: color-mix(in srgb, var(--accent) 75%, #111); }
+.gtitle small { display: block; font-weight: 500; font-style: italic; font-size: 12.5px; color: #5b6880; }
+.gicon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; background: var(--accent); color: #fff; flex: none; }
+.gicon .glyph { width: 17px; height: 17px; }
+.group.added, .group.modified, .group.removed { border-color: var(--status); border-width: 2.5px; background: color-mix(in srgb, var(--status-fill) 55%, #fff); }
+.group .step, .node .step { position: static; }
+.node { position: relative; display: flex; flex-direction: column; align-items: center; text-align: center; width: 168px; padding: 14px 10px 12px; border-radius: 12px; border: 1.5px solid transparent; background: #fff; box-shadow: 0 2px 6px #0f172a0d; }
+.node.unchanged { border-color: #e1e6ee; }
+.node.added, .node.modified, .node.removed { border: 2.5px solid var(--status); background: var(--status-fill); }
+.node.removed { border-style: dashed; }
+.node.removed .tile { filter: grayscale(.6); opacity: .75; }
+.added { --status: #1f7a3f; --status-fill: #e8f6ed; }
+.modified { --status: #9a6200; --status-fill: #fff5d9; }
+.removed { --status: #b42318; --status-fill: #fdecec; }
+.unchanged { --status: #66758a; --status-fill: #f6f8fb; }
+.tile { display: grid; place-items: center; width: 58px; height: 58px; border-radius: 14px; background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 82%, #fff), var(--accent)); color: #fff; box-shadow: 0 6px 14px -6px var(--accent); }
+.tile .glyph { width: 32px; height: 32px; stroke-width: 1.75; }
+.tile.image, .gicon.image { background: none; box-shadow: none; }
+.tile.image .glyph { width: 58px; height: 58px; }
+.gicon.image .glyph { width: 28px; height: 28px; }
+.label, .tech, .desc { max-width: 100%; overflow: hidden; }
+.label { margin-top: 10px; font-weight: 700; font-size: 14.5px; line-height: 1.25; }
+.tech { margin-top: 2px; color: #4b5870; font-size: 12px; font-weight: 500; }
+.desc { margin-top: 5px; color: #3c4658; font-size: 12px; line-height: 1.35; }
+.step { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 999px; background: #1f2937; color: #fff; font-weight: 700; font-size: 12.5px; flex: none; }
+.node > .step { position: absolute; top: -10px; left: -10px; }
+.pill { padding: 2px 8px; border-radius: 999px; background: var(--status); color: #fff; font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+.node > .pill { position: absolute; top: -10px; right: -8px; }
+.group > header .pill { margin-left: auto; }
+svg.wires { position: absolute; inset: 0; z-index: 1; overflow: visible; pointer-events: none; }
+.edge-label { position: absolute; z-index: 2; display: flex; align-items: center; gap: 6px; max-width: 132px; padding: 3px 8px; border-radius: 8px; background: #fff; border: 1px solid #dfe4ec; font-size: 12px; font-weight: 600; line-height: 1.25; text-align: center; transform: translate(-50%, -50%); white-space: normal; }
+.edge-label.added, .edge-label.modified, .edge-label.removed { border-color: var(--status); background: var(--status-fill); color: color-mix(in srgb, var(--status) 80%, #111); }
+.edge-label .step { min-width: 20px; height: 20px; font-size: 11px; }
+.legend { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; margin-top: 30px; padding-top: 14px; border-top: 1px solid #e5e9f0; color: #3c4658; font-size: 12.5px; font-weight: 500; }
+.legend b { font-weight: 700; color: #172033; }
+.legend span.key { display: inline-flex; align-items: center; gap: 8px; }
+.legend i { display: inline-block; width: 22px; height: 14px; border-radius: 4px; border: 2.5px solid var(--status); background: var(--status-fill); }
+.legend i.unchanged { border-width: 1.5px; border-color: #c9d1dc; background: #fff; }
+.legend i.removed { border-style: dashed; }
+.legend svg { width: 30px; height: 10px; }
+"""
+
+ROUTER = r"""
+(() => {
+  const spec = JSON.parse(document.getElementById("edges").textContent);
+  const colors = { unchanged: "#7b8798", added: "#1f7a3f", modified: "#9a6200", removed: "#b42318" };
+  const canvas = document.querySelector(".canvas");
+  const svg = document.querySelector("svg.wires");
+  const NS = "http://www.w3.org/2000/svg";
+  const box = (el) => { const r = el.getBoundingClientRect(), c = canvas.getBoundingClientRect();
+    return { l: r.left - c.left, t: r.top - c.top, r: r.right - c.left, b: r.bottom - c.top }; };
+  const find = (id) => canvas.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  const hits = (p, q, pad = 4) => p.l < q.r + pad && p.r > q.l - pad && p.t < q.b + pad && p.b > q.t - pad;
+
+  // The capture script routes edges around node boxes with libavoid, then calls draw.
+  window.__measure = () => ({
+    nodes: [...canvas.querySelectorAll("[data-id]")].map((el) => ({ id: el.dataset.id, group: el.classList.contains("group"), ...box(el) })),
+    headers: [...canvas.querySelectorAll(".group > header")].map((el) => {
+      const parts = [...el.children].map(box);
+      return { l: Math.min(...parts.map((p) => p.l)), r: Math.max(...parts.map((p) => p.r)), t: Math.min(...parts.map((p) => p.t)), b: Math.max(...parts.map((p) => p.b)) };
+    }),
+    groups: [...canvas.querySelectorAll(".group")].map(box),
+    decor: [...canvas.querySelectorAll(".node > .pill, .node > .step")].map((el) => ({ owner: el.parentElement.dataset.id, ...box(el) })),
+    edges: spec,
+  });
+
+  const rounded = (points, radius = 10) => {
+    let d = `M${points[0][0]},${points[0][1]}`;
+    for (let i = 1; i < points.length - 1; i++) {
+      const [p, c, n] = [points[i - 1], points[i], points[i + 1]];
+      const a = Math.min(radius, Math.hypot(c[0] - p[0], c[1] - p[1]) / 2), b = Math.min(radius, Math.hypot(n[0] - c[0], n[1] - c[1]) / 2);
+      const u = [Math.sign(c[0] - p[0]), Math.sign(c[1] - p[1])], v = [Math.sign(n[0] - c[0]), Math.sign(n[1] - c[1])];
+      d += ` L${c[0] - u[0] * a},${c[1] - u[1] * a} Q${c[0]},${c[1]} ${c[0] + v[0] * b},${c[1] + v[1] * b}`;
+    }
+    const last = points[points.length - 1];
+    return d + ` L${last[0]},${last[1]}`;
+  };
+
+  window.__draw = (routes) => {
+    const defs = document.createElementNS(NS, "defs");
+    for (const [name, color] of Object.entries(colors)) {
+      const marker = document.createElementNS(NS, "marker");
+      Object.entries({ id: `arrow-${name}`, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" })
+        .forEach(([k, v]) => marker.setAttribute(k, v));
+      const tip = document.createElementNS(NS, "path");
+      tip.setAttribute("d", "M0,0 L10,5 L0,10 z"); tip.setAttribute("fill", color);
+      marker.append(tip); defs.append(marker);
+    }
+    svg.append(defs);
+    const problems = [];
+    const nodes = [...canvas.querySelectorAll(".node")].map((el) => ({ id: el.dataset.id, ...box(el) }));
+    const segmentBox = (s, e) => ({ l: Math.min(s[0], e[0]), r: Math.max(s[0], e[0]), t: Math.min(s[1], e[1]), b: Math.max(s[1], e[1]) });
+    const labels = [];
+    routes.forEach((points, index) => {
+      const edge = spec[index];
+      const path = document.createElementNS(NS, "path");
+      path.setAttribute("d", rounded(points));
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", colors[edge.status]);
+      path.setAttribute("stroke-width", edge.status === "unchanged" ? 1.75 : 2.5);
+      if (edge.dashed || edge.status === "removed") path.setAttribute("stroke-dasharray", "7 5");
+      path.setAttribute("marker-end", `url(#arrow-${edge.status})`);
+      if (edge.both) path.setAttribute("marker-start", `url(#arrow-${edge.status})`);
+      svg.append(path);
+      for (let i = 0; i < points.length - 1; i++) {
+        const seg = segmentBox(points[i], points[i + 1]);
+        const crossed = nodes.find((n) => n.id !== edge.from && n.id !== edge.to && hits(seg, n, -2));
+        if (crossed) problems.push(`edge ${edge.from} to ${edge.to} passes through node ${crossed.id}; rearrange items`);
+      }
+    });
+    // Label each edge on its longest free horizontal run that fits, falling back to any segment.
+    routes.forEach((points, index) => {
+      const edge = spec[index];
+      if (!edge.label && !edge.step) return;
+      const el = document.createElement("div");
+      el.className = `edge-label ${edge.status}`;
+      if (edge.step) { const st = document.createElement("span"); st.className = "step"; st.textContent = edge.step; el.append(st); }
+      if (edge.label) { const tx = document.createElement("span"); tx.textContent = edge.label; el.append(tx); }
+      canvas.append(el);
+      const width = el.offsetWidth + 24;
+      const segments = points.slice(0, -1).map((s, i) => [s, points[i + 1]])
+        .map(([s, e]) => ({ s, e, len: Math.hypot(e[0] - s[0], e[1] - s[1]) }))
+        .map((g) => ({ ...g, rank: g.s[1] === g.e[1] && g.len >= width ? g.len + 10000 : g.len }))
+        .sort((x, y) => y.rank - x.rank);
+      let placed = null;
+      for (const { s, e } of segments) {
+        for (const f of [0.5, 0.35, 0.65, 0.2, 0.8]) {
+          el.style.left = `${s[0] + (e[0] - s[0]) * f}px`; el.style.top = `${s[1] + (e[1] - s[1]) * f}px`;
+          const r = box(el);
+          if (!nodes.some((n) => hits(r, n)) && !labels.some((l) => hits(r, l))) { placed = r; break; }
+        }
+        if (placed) break;
+      }
+      if (!placed) { placed = box(el); problems.push(`label "${edge.label || edge.step}" (${edge.from} to ${edge.to}) overlaps a node or label; shorten it or rearrange items`); }
+      labels.push(placed);
+    });
+    for (let i = 0; i < nodes.length; i++) for (let j = i + 1; j < nodes.length; j++)
+      if (hits(nodes[i], nodes[j], -1)) problems.push(`nodes ${nodes[i].id} and ${nodes[j].id} overlap`);
+    document.querySelectorAll(".label, .tech, .desc, .gtitle, .edge-label").forEach((el) => {
+      if (el.scrollWidth > el.clientWidth + 1) problems.push(`text is clipped: "${el.textContent.trim()}"`);
+    });
+    const d = document.getElementById("diagram").getBoundingClientRect();
+    return { width: Math.round(d.width), height: Math.round(d.height), problems };
+  };
+  window.__ready = true;
+})();
+"""
+
+
+def legend(has_steps):
+    keys = "".join(
+        f'<span class="key"><i class="{name}"></i>{label}</span>'
+        for name, (label, _, _) in STATUSES.items()
+    )
+    wires = "".join(
+        f'<span class="key"><svg viewBox="0 0 30 10"><line x1="0" y1="5" x2="30" y2="5" stroke="{stroke}" '
+        f'stroke-width="2.5"{" stroke-dasharray=\"6 4\"" if name == "removed" else ""}/></svg>{label} flow</span>'
+        for name, (label, stroke, _) in STATUSES.items() if name != "unchanged"
+    )
+    step = '<span class="key"><span class="step">1</span>Step order</span>' if has_steps else ""
+    return f'<div class="legend"><b>Legend</b>{keys}{wires}{step}</div>'
+
+
+def build_page(spec, base):
+    if not isinstance(spec, dict):
+        raise SpecError("spec must be a JSON object")
+    check_keys(spec, ROOT_KEYS, "spec")
+    renderer = Renderer(base)
+    title = text(spec.get("title"), "spec", "title", required=True)
+    subtitle = text(spec.get("subtitle"), "spec", "subtitle")
+    note = text(spec.get("note"), "spec", "note")
+    direction = renderer.direction(spec, "spec", "row")
+    body = renderer.items(spec.get("items"), "spec")
+    edges = renderer.edges(spec.get("edges", []))
+    source = json.dumps(spec)
+    has_steps = '"step"' in source
+    edge_json = json.dumps(edges).replace("</", "<\\/")
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>{title}</title>
+<style>{font_faces()}{STYLE}</style></head><body>
+<div id="diagram">
+<h1>{title}</h1>{f'<p class="subtitle">{subtitle}</p>' if subtitle else ''}{f'<span class="note">{note}</span>' if note else ''}
+<div class="canvas"><svg class="wires" aria-hidden="true"></svg><div class="items {direction}">{body}</div></div>
+{legend(has_steps)}
+</div>
+<script type="application/json" id="edges">{edge_json}</script>
+<script>document.fonts.ready.then(() => {{{ROUTER}}});</script>
+</body></html>
+"""
+
+
+def comparison_page(images, sizes):
+    """Embed the captured PNGs only, so the review page has no script."""
+    panels = []
+    for name in ("before", "after"):
+        data = base64.b64encode(images[name]).decode("ascii")
+        title = name.capitalize()
+        width, height = sizes[name]
+        panels.append(f'''<section aria-labelledby="{name}-heading">
+<header><h2 id="{name}-heading">{title}</h2><nav aria-label="{title} downloads">
+<a href="{name}.png" download>PNG</a><a href="{name}.html">HTML</a><a href="{name}.json" download>Spec</a></nav></header>
+<div class="diagram"><img src="data:image/png;base64,{data}" width="{width}" height="{height}" alt="{title} architecture diagram"></div>
+</section>''')
+    return '''<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<title>Architecture comparison</title>
+<style>
+:root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #192535; background: #eef1f5; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 28px; }
+main { max-width: 2000px; margin: 0 auto; }
+h1 { font-size: clamp(1.5rem, 3vw, 2.25rem); margin: 0 0 20px; letter-spacing: -.02em; }
+.comparison { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+section { min-width: 0; border: 1px solid #d5dce6; border-radius: 12px; background: #fff; overflow: hidden; }
+header { padding: 8px 16px; border-bottom: 1px solid #e3e8ef; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+h2 { font-size: 1.1rem; margin: 0; }
+nav { display: flex; gap: 4px; }
+a { display: inline-flex; align-items: center; min-height: 44px; padding: 8px; color: #174ba2; }
+.diagram { overflow: auto; }
+img { display: block; width: 100%; min-width: 640px; height: auto; }
+@media (max-width: 900px) { body { padding: 16px 10px; } .comparison { grid-template-columns: minmax(0, 1fr); } img { min-width: 760px; } }
+</style></head><body><main>
+<h1>Architecture comparison</h1>
+<div class="comparison">''' + "\n".join(panels) + '''</div>
+</main></body></html>
+'''
+
+
+def kill_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def capture(jobs, edge_count=0):
+    """Run Chromium once for the given pages; return layout reports keyed by HTML path."""
+    script = TOOL / "capture.mjs"
+    if not (MODULES / "playwright-core").is_dir():
+        raise SpecError(f"Playwright is not installed; run: npm ci --prefix {TOOL}")
+    args = ["node", str(script)] + [f"{page}::{png}" for page, png in jobs]
+    # Edge routing is CPU-bound and cannot be interrupted from inside node, so the whole
+    # process group (node plus Chromium children) is killed on timeout.
+    timeout = int(os.environ.get("PR_ARCHITECTURE_TIMEOUT", "240"))
+    try:
+        process = subprocess.Popen(args, cwd=TOOL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    except OSError as error:
+        raise SpecError(f"browser capture failed: {error}") from error
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(process)
+        process.communicate()
+        raise SpecError(
+            f"render timed out after {timeout}s routing {edge_count} edges; "
+            "simplify edges or raise PR_ARCHITECTURE_TIMEOUT"
+        ) from None
+    except BaseException:
+        kill_group(process)
+        raise
+    kill_group(process)
+    if process.returncode:
+        raise SpecError(f"browser capture failed: {stderr.strip()[-3000:]}")
+    return json.loads(stdout)
+
+
+def file_digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def render_key(page):
+    """Cache key: page HTML (spec text, resolved icons, fonts, styles) plus renderer digests."""
+    digest = hashlib.sha256()
+    digest.update(page.encode("utf-8"))
+    for path in (Path(__file__).resolve(), TOOL / "capture.mjs", TOOL / "package-lock.json"):
+        digest.update(file_digest(path).encode("ascii"))
+    return digest.hexdigest()
+
+
+def cache_root():
+    return Path(os.environ.get("PR_ARCHITECTURE_CACHE") or Path.home() / ".cache" / "pr-architecture") / "renders"
+
+
+def cache_load(key, png, html_path):
+    """Copy cached PNG into place and return the stored report, or None on a miss."""
+    entry = cache_root() / key
+    try:
+        report = json.loads((entry / "report.json").read_text(encoding="utf-8"))
+        shutil.copyfile(entry / "render.png", png)
+    except (OSError, ValueError):
+        return None
+    return report
+
+
+def cache_store(key, png, report):
+    entry = cache_root() / key
+    temp = entry.with_name(f".{key}.{os.getpid()}")
+    try:
+        temp.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(png, temp / "render.png")
+        (temp / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        os.replace(temp, entry)
+    except OSError:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def load_spec(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise SpecError(f"{path.name}: invalid JSON at line {error.lineno}: {error.msg}") from error
+
+
+def check_before_statuses(spec):
+    """Keep the pre-change architecture neutral without altering its topology."""
+    def check(item, where):
+        status = item.get("status", "unchanged")
+        if status != "unchanged":
+            raise SpecError(
+                f"{where}: before status must be 'unchanged' or omitted, got {status!r}; "
+                "show change highlights only in the after spec"
+            )
+
+    def items(children, where):
+        for index, item in enumerate(children):
+            location = f"{where} item {index + 1}"
+            check(item, location)
+            if "group" in item:
+                items(item["items"], location)
+
+    items(spec["items"], "spec")
+    for index, edge in enumerate(spec.get("edges", [])):
+        check(edge, f"edge {index + 1}")
+
+
+def render(before, after, output):
+    """Validate, render, and capture both specs before creating the output directory."""
+    sources = {"before": Path(before).resolve(), "after": Path(after).resolve()}
+    output = Path(output).absolute()
+    if output.exists() or output.is_symlink():
+        raise SpecError(f"output already exists: {output}")
+    if not output.parent.is_dir():
+        raise SpecError(f"output parent directory does not exist: {output.parent}")
+    for source in sources.values():
+        if not source.is_file():
+            raise SpecError(f"spec does not exist: {source}")
+        if source.suffix.lower() != ".json":
+            raise SpecError(f"spec filename must end in .json: {source}")
+    with tempfile.TemporaryDirectory(prefix=".pr-architecture-", dir=output.parent) as directory:
+        staging = Path(directory)
+        jobs, keys, reports, edge_count = [], {}, {}, 0
+        for name, source in sources.items():
+            try:
+                spec = load_spec(source)
+                page = build_page(spec, source.parent)
+                if name == "before":
+                    check_before_statuses(spec)
+            except SpecError as error:
+                raise SpecError(f"{name}: {error}") from error
+            (staging / f"{name}.html").write_text(page, encoding="utf-8")
+            shutil.copyfile(source, staging / f"{name}.json")
+            html_path, png_path = staging / f"{name}.html", staging / f"{name}.png"
+            keys[name] = render_key(page)
+            cached = cache_load(keys[name], png_path, html_path)
+            if cached is None:
+                jobs.append((html_path, png_path))
+                edge_count += len(spec.get("edges", []))
+            else:
+                reports[str(html_path)] = cached
+        if jobs:
+            reports.update(capture(jobs, edge_count))
+            for html_path, png_path in jobs:
+                name = html_path.stem
+                cache_store(keys[name], png_path, reports[str(html_path)])
+        problems = []
+        sizes, images = {}, {}
+        for name in sources:
+            report = reports[str(staging / f"{name}.html")]
+            problems += [f"{name}: {problem}" for problem in report["problems"]]
+            sizes[name] = (report["width"], report["height"])
+            images[name] = (staging / f"{name}.png").read_bytes()
+            if not images[name].startswith(b"\x89PNG\r\n\x1a\n"):
+                raise SpecError(f"browser did not produce a PNG for {name}")
+        if problems:
+            raise SpecError("layout problems:\n  - " + "\n  - ".join(dict.fromkeys(problems)))
+        (staging / "index.html").write_text(comparison_page(images, sizes), encoding="utf-8")
+        # Exclusive directory creation prevents replacing existing reviewer artifacts.
+        output.mkdir()
+        try:
+            for artifact in staging.iterdir():
+                shutil.copyfile(artifact, output / artifact.name)
+        except OSError:
+            shutil.rmtree(output)
+            raise
+    return output
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Render before/after architecture JSON specs as HTML, PNG, and a side-by-side comparison.",
+        epilog="Spec format and examples: config/pr-architecture/ in the repository. The output directory must not exist.",
+    )
+    parser.add_argument("before", type=Path, help="JSON spec describing the architecture before the change")
+    parser.add_argument("after", type=Path, help="JSON spec describing the architecture after the change")
+    parser.add_argument("--out", type=Path, required=True, help="new directory for PNG, HTML, specs, and index.html")
+    args = parser.parse_args(argv)
+    try:
+        output = render(args.before, args.after, args.out)
+    except (SpecError, OSError) as error:
+        parser.exit(1, f"pr-architecture: {error}\n")
+    print(f"Rendered architecture comparison: {output / 'index.html'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

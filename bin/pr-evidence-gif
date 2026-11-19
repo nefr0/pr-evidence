@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Convert a real browser recording into an animated GIF without frame sampling."""
+
+import argparse
+import math
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def positive_number(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be a finite number greater than zero")
+    return number
+
+
+def start_number(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be a finite number greater than or equal to zero")
+    return number
+
+
+def positive_integer(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be an integer greater than zero")
+    return number
+
+
+def command(source, target, *, start=None, duration=None, width=None):
+    """Keep source timestamps and all frames; trim or resize only when requested."""
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n"]
+    if start is not None:
+        args.extend(["-ss", str(start)])
+    args.extend(["-i", str(source)])
+    if duration is not None:
+        args.extend(["-t", str(duration)])
+    resize = f"scale={width}:-1:flags=lanczos," if width is not None else ""
+    filters = (
+        f"[0:v]{resize}split[frames][colors];"
+        "[colors]palettegen=stats_mode=diff[palette];"
+        "[frames][palette]paletteuse=dither=sierra2_4a:diff_mode=rectangle[gif]"
+    )
+    args.extend([
+        "-filter_complex", filters, "-map", "[gif]", "-an",
+        "-fps_mode", "passthrough", "-loop", "0", str(target),
+    ])
+    return args
+
+
+def validate_animation(path):
+    """Decode every GIF frame and reject a static or damaged result."""
+    from PIL import Image
+
+    with Image.open(path) as animation:
+        if animation.format != "GIF" or animation.n_frames < 2:
+            raise ValueError("conversion produced a still image; animated evidence needs at least two frames")
+        frames = animation.n_frames
+        for index in range(frames):
+            animation.seek(index)
+            animation.load()
+        if animation.info.get("loop") != 0:
+            raise ValueError("converted GIF must loop indefinitely")
+    return frames
+
+
+def convert(source, target, *, start=None, duration=None, width=None):
+    source, target = Path(source), Path(target)
+    if not source.is_file():
+        raise ValueError(f"input recording does not exist: {source}")
+    if target.suffix.lower() != ".gif":
+        raise ValueError("output filename must end in .gif")
+    if target.exists():
+        raise ValueError(f"output already exists: {target}")
+    if not target.parent.is_dir():
+        raise ValueError(f"output directory does not exist: {target.parent}")
+    if shutil.which("ffmpeg") is None:
+        raise ValueError("ffmpeg is required")
+    try:
+        import PIL  # noqa: F401
+    except ImportError as error:
+        raise ValueError("Pillow is required to validate animated GIF evidence") from error
+    with tempfile.TemporaryDirectory(prefix="pr-evidence-gif-", dir=target.parent) as directory:
+        temporary = Path(directory) / "evidence.gif"
+        result = subprocess.run(
+            command(source, temporary, start=start, duration=duration, width=width),
+            capture_output=True, text=True, check=False,
+        )
+        if result.returncode:
+            raise ValueError(f"ffmpeg failed: {result.stderr.strip()[-4000:]}")
+        frames = validate_animation(temporary)
+        # Exclusive creation also prevents an overwrite if another process races us.
+        with target.open("xb") as destination, temporary.open("rb") as recording:
+            shutil.copyfileobj(recording, destination)
+    return frames
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path, help="Playwright video recording, normally .webm")
+    parser.add_argument("output", type=Path, help="new .gif file; existing files are never overwritten")
+    parser.add_argument("--start", type=start_number, help="explicit trim start in seconds")
+    parser.add_argument("--duration", type=positive_number, help="explicit trim duration in seconds")
+    parser.add_argument("--width", type=positive_integer, help="resize width in pixels; default keeps source size")
+    options = parser.parse_args(argv)
+    try:
+        frames = convert(options.input, options.output, start=options.start, duration=options.duration, width=options.width)
+    except (OSError, ValueError) as error:
+        print(f"pr-evidence-gif: {error}", file=sys.stderr)
+        return 1
+    print(f"Created {options.output} ({frames} frames). Inspect the GIF before publishing it as evidence.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

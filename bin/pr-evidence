@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""Create or update a PR from one pr.md and verify the posted body by hash.
+
+Usage: pr-evidence create PR.md [--dry-run] [-v]
+       pr-evidence render PR.md [-v]
+Output: `<PR url>` and `hash 8/8 ok` (dry run: `inspect <inspection.png>` and `hash 8 written`).
+Chore mode: when the diff is a chore (same test as pr-evidence-guard) and pr.md has no `ab` front-matter key and no
+`## Evidence` section, no section is required: only the optional `## What`, `## Why`, `## How` present are posted (no
+ab.json, evidence or diagrams); an empty body hashes the title only (`hash 1/1 ok`). Writing `## Evidence` or `ab`
+opts into the full path.
+Full mode fails (exit 2) when docs/architecture.json is identical to the merge base, or both rendered diagrams are
+byte-identical, unless front matter says `architecture: unchanged - <reason>` (a waiver still renders both diagrams).
+`render` derives both specs, renders them and prints `inspect <png>`; it needs no ab.json, evidence or gh.
+Exit codes: 0 ok, 1 runtime or hash failure, 2 invalid pr.md or evidence.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import html
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT_NAME = "pr-evidence-out"
+MAX_GIF_BYTES = 10 * 1024 * 1024
+MAX_MEDIA_BYTES = 32 * 1024 * 1024
+MAX_PANEL_WIDTH = 1600
+IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
+PLACEHOLDER = re.compile(r"\b(?:TODO|TBD|N/A|not measured|replace[-_ ]?me)\b", re.I)
+AUTHORED_TODO = re.compile(r"\bTODO:")
+OPTIONS = {"verbose": False}
+CHORE_KEYS = ("what", "why", "how")
+SECTION = {"what": "What", "why": "Why", "how": "How", "evidence": "Evidence"}
+
+
+class Rejected(Exception):
+    """The input is invalid; `lines` are printed as they are and the exit code is 2."""
+
+    def __init__(self, lines):
+        self.lines = list(lines)
+        super().__init__("\n".join(self.lines))
+
+
+def say(message):
+    """Progress line, shown only with -v."""
+    if OPTIONS["verbose"]:
+        print(message, file=sys.stderr)
+
+
+def digest(path):
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def fingerprint(values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def atomic_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def load_tool(name):
+    """Import tools/pr-evidence/<name>.py once, under a private module name."""
+    module_name = f"pr_evidence_{name}"
+    if module_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(module_name, ROOT / f"tools/pr-evidence/{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[module_name]
+
+
+def load_script(name, relative):
+    loader = importlib.machinery.SourceFileLoader(name, str(ROOT / relative))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def guard_module():
+    return load_script("pr_evidence_guard", "bin/pr-evidence-guard")
+
+
+def task_guard_module():
+    return load_script("task_issue_guard", "bin/task-issue-guard")
+
+
+# ---- semantic checks -------------------------------------------------------
+
+class Report:
+    """Collects `pr.md:<line> <section>: <message>` problems, sorted by line."""
+
+    def __init__(self, spec):
+        self.spec = spec
+        self.items = []
+
+    def add(self, key, section, message):
+        """Record a problem. A line-map value that is text (an ab.json field) is reported as `<ab file> <field>`."""
+        where = self.spec.lines.get(key, 1)
+        if isinstance(where, str):
+            self.items.append((self.spec.lines.get("ab", 1), f"{where}: {message}"))
+        else:
+            self.items.append((where, f"{self.spec.path.name}:{where} {section}: {message}"))
+
+    def lines(self):
+        return [text for unused, text in sorted(self.items, key=lambda item: item[0])]
+
+
+def present_keys(manifest):
+    """The optional chore prose keys (what, why, how) that pr.md actually has, in order."""
+    return tuple(key for key in CHORE_KEYS if key in manifest)
+
+
+def prose_texts(manifest, names):
+    for name in names:
+        for index, text in enumerate(manifest[name]):
+            yield f"{name}[{index}]", SECTION[name], text, AUTHORED_TODO
+
+
+def authored_texts(manifest):
+    """Yield (line key, section, text, placeholder pattern) for every authored string."""
+    yield from prose_texts(manifest, ("what", "why", "how"))
+    comparison = manifest["comparison"]
+    for name in ("scenario", "protocol", "baseline", "candidate", "quality", "limitations"):
+        yield f"comparison.{name}", "ab", comparison[name], PLACEHOLDER
+    for index, result in enumerate(comparison["results"]):
+        for name in ("metric", "before", "after"):
+            yield f"comparison.results[{index}].{name}", "ab", result[name], PLACEHOLDER
+    for index, text in enumerate(comparison["sources"]):
+        yield f"comparison.sources[{index}]", "ab", text, PLACEHOLDER
+    for index, item in enumerate(manifest["evidence"]["items"]):
+        yield f"evidence.items[{index}].caption", SECTION["evidence"], item["caption"], AUTHORED_TODO
+
+
+def line_message(text):
+    if not text.strip() or any(ord(char) < 32 or ord(char) == 127 for char in text):
+        return "expected a nonempty single line without control characters"
+    if "![" in text or "<img" in text.lower():
+        return 'must not inject image embeds ("![" or "<img")'
+    return None
+
+
+def text_problems(spec, report, texts=authored_texts):
+    for key, section, text, pattern in texts(spec.manifest):
+        message = line_message(text)
+        if not message and pattern.search(text):
+            message = "placeholder"
+        if message:
+            report.add(key, section, message)
+
+
+def comparison_problems(spec, report):
+    comparison = spec.manifest["comparison"]
+    if comparison["baseline"].strip().casefold() == comparison["candidate"].strip().casefold():
+        report.add("comparison.candidate", "ab", "Candidate must differ from Baseline")
+
+
+def unchanged_message(arch, spec):
+    """The unchanged-architecture failure text (after `pr.md:<line> architecture: `)."""
+    name = spec.architecture or arch.DEFAULT_SPEC
+    if spec.before:
+        reference = f"before {spec.before}"
+    else:
+        reference = "merge base " + arch.merge_base(arch.repo_root(Path.cwd()), spec.base or "main")[:7]
+    return f"{name} identical to {reference}; edit it or set architecture: unchanged \u2014 <reason>"
+
+
+def architecture_problems(spec, report):
+    """Derive the before/after specs from the architecture file at the merge base and at HEAD."""
+    arch = load_tool("arch_diff")
+    options = {"architecture": spec.architecture, "before": spec.before, "base": spec.base,
+               "cwd": Path.cwd(), "pr_dir": spec.path.parent}
+    try:
+        paths = arch.build(options, spec.path.parent / OUT_NAME)
+    except arch.ArchError as error:
+        report.add("architecture", "architecture", str(error))
+        return
+    spec.manifest["architecture"] = {name: str(path) for name, path in paths.items()}
+    if paths.unchanged and not spec.arch_waiver:
+        try:
+            report.add("architecture", "architecture", unchanged_message(arch, spec))
+        except arch.ArchError as error:
+            report.add("architecture", "architecture", str(error))
+
+
+def identical_render_problem(spec, rendered):
+    """Rejected when the two rendered diagrams are byte-identical and no waiver explains it."""
+    if spec.arch_waiver or digest(rendered[0]) != digest(rendered[1]):
+        return
+    where = spec.lines.get("architecture", 1)
+    raise Rejected([f"{spec.path.name}:{where} architecture: before.png identical to after.png; "
+                    "edit the architecture spec or set architecture: unchanged \u2014 <reason>"])
+
+
+def image_problem(path, motion=False):
+    """Why this file cannot be evidence (size, format, decoding, GIF frames), or None."""
+    from PIL import Image
+    limit = MAX_GIF_BYTES if motion else MAX_MEDIA_BYTES
+    size = path.stat().st_size
+    if size > limit:
+        return f"{size} bytes exceeds the {limit // 2**20} MiB limit"
+    try:
+        with Image.open(path) as image:
+            if image.format not in IMAGE_FORMATS:
+                return f"unsupported image format {image.format}"
+            if motion and (image.format != "GIF" or image.n_frames < 2):
+                return "motion needs an animated GIF with at least 2 frames"
+            for frame in range(getattr(image, "n_frames", 1)):
+                image.seek(frame)
+                image.load()
+    except (OSError, EOFError, ValueError, SyntaxError) as error:
+        return f"cannot decode image: {error}"
+    return None
+
+
+def inspect_image(path, motion=False):
+    message = image_problem(path, motion)
+    if message:
+        raise ValueError(f"evidence {path}: {message}")
+
+
+def media_problems(spec, report):
+    motion = spec.manifest["evidence"]["type"] == "motion"
+    for index, item in enumerate(spec.manifest["evidence"]["items"]):
+        message = image_problem(Path(item["path"]), motion)
+        if message:
+            report.add(f"evidence.items[{index}].path", SECTION["evidence"], message)
+
+
+def check_chore(spec):
+    report = Report(spec)
+    text_problems(spec, report, lambda manifest: prose_texts(manifest, present_keys(manifest)))
+    if report.items:
+        raise Rejected(report.lines())
+
+
+def check_spec(spec):
+    report = Report(spec)
+    for check in (text_problems, comparison_problems, architecture_problems, media_problems):
+        check(spec, report)
+    if report.items:
+        raise Rejected(report.lines())
+
+
+# ---- stage cache -----------------------------------------------------------
+
+def run_command(argv):
+    # outlast the renderer's own capture timeout (PR_ARCHITECTURE_TIMEOUT) on a loaded host
+    limit = max(300, int(os.environ.get("PR_ARCHITECTURE_TIMEOUT", "600")) + 120)
+    result = subprocess.run([str(part) for part in argv], capture_output=True, text=True, timeout=limit)
+    if result.returncode:
+        raise ValueError(f"Command failed ({result.returncode}): {' '.join(map(str, argv))}\n{(result.stderr or result.stdout)[-5000:]}")
+    return result.stdout
+
+
+def load_state(path):
+    try:
+        value = json.loads(path.read_text())
+        if value.get("version") == 1 and isinstance(value.get("stages"), dict):
+            return value
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {"version": 1, "stages": {}}
+
+
+def cached_artifacts(record, key):
+    if not isinstance(record, dict) or record.get("key") != key:
+        return None
+    artifacts = record.get("artifacts")
+    if not isinstance(artifacts, dict) or not artifacts:
+        return None
+    try:
+        if all(digest(source) == expected for source, expected in artifacts.items()):
+            return [Path(source) for source in artifacts]
+    except (OSError, TypeError):
+        pass
+    return None
+
+
+def replace_directory(fresh, final):
+    """Swap fresh into final: move the old stage aside, rename fresh in, delete the old one."""
+    aside = final.with_name(f".{final.name}.old-{os.getpid()}")
+    shutil.rmtree(aside, ignore_errors=True)
+    if final.exists():
+        final.rename(aside)
+    fresh.rename(final)
+    shutil.rmtree(aside, ignore_errors=True)
+
+
+class Pipeline:
+    def __init__(self, output):
+        self.output = output
+        self.state_path = output / "state.json"
+        self.state = load_state(self.state_path)
+        (output / "stages").mkdir(parents=True, exist_ok=True)
+
+    def produce(self, name, producer):
+        """Run producer in a scratch dir inside stages/, then atomically install stages/<name>/."""
+        stages = self.output / "stages"
+        scratch = Path(tempfile.mkdtemp(prefix=f".{name}-", dir=stages))
+        scratch.chmod(0o755)
+        try:
+            produced = producer(scratch)
+            final = stages / name
+            artifacts = [final / path.relative_to(scratch) for path in produced]
+            replace_directory(scratch, final)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        return artifacts
+
+    def stage(self, name, inputs, producer):
+        key = fingerprint(inputs)
+        cached = cached_artifacts(self.state["stages"].get(name), key)
+        if cached:
+            say(f"stage {name} reused")
+            return cached
+        artifacts = self.produce(name, producer)
+        self.state["stages"][name] = {"key": key, "artifacts": {str(path): digest(path) for path in artifacts}}
+        atomic_json(self.state_path, self.state)
+        say(f"stage {name} created")
+        return artifacts
+
+
+# ---- architecture and media ------------------------------------------------
+
+def icon_dependencies(value, base):
+    dependencies = {}
+    if isinstance(value, dict):
+        icon = value.get("icon")
+        if isinstance(icon, str) and icon.endswith((".svg", ".png")) and not icon.startswith("d2:"):
+            source = (base / icon).resolve()
+            dependencies[str(source)] = digest(source)
+        for child in value.values():
+            dependencies.update(icon_dependencies(child, base))
+    elif isinstance(value, list):
+        for child in value:
+            dependencies.update(icon_dependencies(child, base))
+    return dependencies
+
+
+def architecture_inputs(specs):
+    dependencies = {str(ROOT / "bin/pr-architecture"): digest(ROOT / "bin/pr-architecture"), "orchestrator": digest(Path(__file__))}
+    tool = ROOT / "tools/pr-architecture"
+    for source in sorted(tool.glob("*")):
+        if source.is_file() and not source.name.startswith("preview."):
+            dependencies[str(source)] = digest(source)
+    for source in specs.values():
+        dependencies[str(source)] = digest(source)
+        dependencies.update(icon_dependencies(json.loads(source.read_text()), source.parent))
+    for folder in (tool / "node_modules/lucide-static/icons", Path.home() / ".cache/pr-architecture/d2-icons"):
+        if folder.is_dir():
+            dependencies.update({str(source): digest(source) for source in sorted(folder.glob("*.svg"))})
+    return dependencies
+
+
+def render_architecture(pipeline, specs):
+    def produce(staging):
+        destination = staging / "render"
+        run_command([sys.executable, ROOT / "bin/pr-architecture", specs["before"], specs["after"], "--out", destination])
+        return [destination / name for name in ("before.png", "after.png", "index.html")]
+    rendered = pipeline.stage("architecture", architecture_inputs(specs), produce)
+    preview = ROOT / "tools/pr-architecture/preview.mjs"
+
+    def previews(staging):
+        destination = staging / "preview"
+        run_command(["node", preview, rendered[2], destination])
+        return [destination / "desktop.png"]
+    inspected = pipeline.stage("previews", {"html": digest(rendered[2]), "helper": digest(preview)}, previews)
+    return rendered, inspected
+
+
+def contact_frames(count):
+    """Frame indices shown on the contact sheet: up to 8, evenly spaced, first and last included."""
+    return sorted(set(round(index * (count - 1) / min(7, count - 1)) for index in range(min(8, count))))
+
+
+def contact_sheet(source, target):
+    """Render up to 8 evenly spaced frames of an animation, each labeled with its start time."""
+    from PIL import Image, ImageDraw, ImageOps
+    with Image.open(source) as animation:
+        count = animation.n_frames
+        selected = contact_frames(count)
+        sheet = Image.new("RGB", (960, 220 * math.ceil(len(selected) / 4)), "white")
+        drawing = ImageDraw.Draw(sheet)
+        elapsed, position = 0, 0
+        for frame in range(count):
+            animation.seek(frame)
+            if frame in selected:
+                thumbnail = ImageOps.contain(animation.convert("RGB"), (230, 185))
+                column, row = position % 4, position // 4
+                sheet.paste(thumbnail, (column * 240, row * 220))
+                drawing.text((column * 240 + 4, row * 220 + 190), f"{elapsed / 1000:.3f} s", fill="black")
+                position += 1
+            elapsed += animation.info.get("duration", 0)
+        sheet.save(target)
+
+
+def process_media(pipeline, evidence):
+    """Copy each evidence file into a stage; motion evidence also gets a contact sheet. Returns (files, inspection)."""
+    artifacts, inspection = [], []
+    motion = evidence["type"] == "motion"
+    for index, item in enumerate(evidence["items"]):
+        source = Path(item["path"])
+        inputs = {"source": digest(source), "motion": motion, "implementation": digest(Path(__file__))}
+
+        def produce(staging, source=source):
+            target = staging / ("evidence" + source.suffix.lower())
+            shutil.copyfile(source, target)
+            inspect_image(target, motion)
+            if motion:
+                contact_sheet(target, staging / "contact-sheet.png")
+                return [target, staging / "contact-sheet.png"]
+            return [target]
+        results = pipeline.stage(f"media-{index}", inputs, produce)
+        inspect_image(results[0], motion)
+        artifacts.append(results[0])
+        inspection.append(results[1] if motion else results[0])
+    return artifacts, inspection
+
+
+# ---- inspection image and body ---------------------------------------------
+
+def label_panel(label, path):
+    from PIL import Image, ImageDraw, ImageFont
+    with Image.open(path) as source:
+        picture = source.convert("RGB")
+    if picture.width > MAX_PANEL_WIDTH:
+        picture = picture.resize((MAX_PANEL_WIDTH, max(1, round(picture.height * MAX_PANEL_WIDTH / picture.width))))
+    panel = Image.new("RGB", (picture.width, picture.height + 26), "white")
+    ImageDraw.Draw(panel).text((6, 4), label, fill="black", font=ImageFont.load_default(size=16))
+    panel.paste(picture, (0, 26))
+    return panel
+
+
+def build_inspection(output, panels):
+    """Stack labeled panels into one image so a reviewer views a single file."""
+    from PIL import Image
+    images = [label_panel(label, path) for label, path in panels]
+    canvas = Image.new("RGB", (max(image.width for image in images), sum(image.height + 8 for image in images)), (210, 210, 210))
+    top = 0
+    for image in images:
+        canvas.paste(image, (0, top))
+        top += image.height + 8
+    target = output / "inspection.png"
+    temporary = output / "inspection.tmp.png"
+    canvas.save(temporary)
+    temporary.replace(target)
+    return target
+
+
+def inspection_panels(previews, evidence_inspection, motion):
+    panels = list(zip(("Architecture preview",), previews))
+    kind = "contact sheet" if motion else "image"
+    return panels + [(f"Evidence {index} {kind}", path) for index, path in enumerate(evidence_inspection)]
+
+
+def attach_assets(output, assets):
+    """Copy assets next to body.md; return the `./name` refs that gh --attach uploads."""
+    refs = {}
+    for name, source in assets.items():
+        filename = name + source.suffix.lower()
+        shutil.copyfile(source, output / filename)
+        refs[name] = "./" + filename
+    return refs
+
+
+def image_bullet(alt, url):
+    escaped = html.escape(alt, quote=True).replace("[", "&#91;").replace("]", "&#93;").replace("\\", "&#92;")
+    target = url if url.startswith("./") else f"<{url}>"
+    return f"- ![{escaped}]({target})"
+
+
+def comparison_section(comparison):
+    methods = {"paired-before-after": "paired before/after", "randomized-ab": "randomized A/B"}
+    bullets = ["Method: " + methods[comparison["method"]]]
+    bullets.extend(name.title() + ": " + comparison[name] for name in ("scenario", "protocol", "baseline", "candidate"))
+    bullets.extend(f"Result: {result['metric']}; Before: {result['before']}; After: {result['after']}" for result in comparison["results"])
+    bullets.append("Quality: " + comparison["quality"])
+    bullets.extend("Source: " + source for source in comparison["sources"])
+    bullets.append("Limitations: " + comparison["limitations"])
+    return "## A/B results\n\n" + "\n".join("- " + bullet for bullet in bullets)
+
+
+def write_body(output, manifest, urls):
+    sections = []
+    for name in ("what", "why", "how"):
+        sections.append("## " + name.title() + "\n\n" + "\n".join("- " + bullet for bullet in manifest[name]))
+    sections.append(comparison_section(manifest["comparison"]))
+    for name in ("before", "after"):
+        sections.append(f"## Architecture {name}\n\n" + image_bullet(f"Architecture {name}", urls[f"architecture_{name}"]))
+    bullets = ["- Evidence type: " + manifest["evidence"]["type"]]
+    for index, item in enumerate(manifest["evidence"]["items"]):
+        bullets.extend([image_bullet(item["alt"], urls[f"evidence_{index}"]), "- " + item["caption"]])
+    sections.append("## Screenshot evidence\n\n" + "\n".join(bullets))
+    temporary = output / "body.tmp"
+    temporary.write_text("\n\n".join(sections) + "\n" if sections else "")
+    target = output / "body.md"
+    temporary.replace(target)
+    return target
+
+
+def validate_body(target):
+    """Run the evidence guard on body.md; on failure raise Rejected with only the first sentence of its reason."""
+    result = subprocess.run([sys.executable, ROOT / "bin/pr-evidence-guard", "validate-body", target],
+                            capture_output=True, text=True, timeout=120)
+    if result.returncode:
+        raise Rejected([load_tool("pr_post").first_sentence(result.stdout or result.stderr) or "body rejected by pr-evidence-guard"])
+
+
+def build(spec, output):
+    """Run the cached stages, write inspection.png and a validated body.md. Returns (inspection path, attach refs)."""
+    pipeline = Pipeline(output)
+    evidence = spec.manifest["evidence"]
+    media, inspection = process_media(pipeline, evidence)
+    specs = {name: Path(source) for name, source in spec.manifest["architecture"].items()}
+    rendered, previews = render_architecture(pipeline, specs)
+    identical_render_problem(spec, rendered)
+    assets = {"architecture_before": rendered[0], "architecture_after": rendered[1]}
+    assets.update({f"evidence_{index}": source for index, source in enumerate(media)})
+    refs = attach_assets(output, assets)
+    sheet = build_inspection(output, inspection_panels(previews, inspection, evidence["type"] == "motion"))
+    validate_body(write_body(output, spec.manifest, refs))
+    return sheet, list(refs.values())
+
+
+def build_chore(spec, output):
+    """Chore body.md: the present What/Why/How sections only (empty when none). No evidence, diagrams or guard validation (the guard exempts chores)."""
+    sections = ["## " + name.title() + "\n\n" + "\n".join("- " + bullet for bullet in spec.manifest[name]) for name in present_keys(spec.manifest)]
+    temporary = output / "body.tmp"
+    temporary.write_text("\n\n".join(sections) + "\n")
+    temporary.replace(output / "body.md")
+
+
+# ---- hashes, posting, verification -----------------------------------------
+
+def local_hashes(spec, output, names=None):
+    """Title plus the section hashes of the local body.md (8 keys; a chore body has title plus its present sections)."""
+    body_hash = load_tool("body_hash")
+    try:
+        sections = body_hash.section_hashes((output / "body.md").read_text(), body_hash.local_resolver(output), names)
+    except body_hash.BodyHashError as error:
+        raise Rejected([f"body.md: {error}"]) from error
+    return {"title": body_hash.title_hash(spec.title), **sections}
+
+
+def posted_hashes(posted, names=None):
+    body_hash = load_tool("body_hash")
+    resolver = body_hash.posted_resolver(posted["body"], posted["body_html"])
+    return {"title": body_hash.title_hash(posted["title"]), **body_hash.section_hashes(posted["body"], resolver, names)}
+
+
+def verify(posted_pr, posted, local):
+    """Compare local and posted hashes. Returns the success lines or raises Rejected-style failure lines."""
+    body_hash = load_tool("body_hash")
+    try:
+        mismatched = body_hash.compare(local, posted_hashes(posted, [key for key in local if key != "title"]))
+    except body_hash.BodyHashError as error:
+        return [f"hash error: {error}"] + ([posted_pr["gh_error"]] if posted_pr["gh_error"] else [])
+    if mismatched:
+        return [f"hash mismatch: {key}" for key in mismatched]
+    return []
+
+
+VERIFY_BACKOFF = (5, 10)  # seconds slept before retries 2 and 3: a fresh upload can 404 or lack its <img> briefly
+
+
+def verify_with_retry(post, posted_pr, local, sleep=time.sleep):
+    """Re-fetch and verify up to 3 times while the only failure is an unresolved image (propagation delay)."""
+    for delay in (*VERIFY_BACKOFF, None):
+        posted = post.fetch_posted(posted_pr["repo"], posted_pr["number"], Path.cwd())
+        failures = verify(posted_pr, posted, local)
+        if delay is None or not failures or not failures[0].startswith("hash error: image "):
+            return failures
+        sleep(delay)
+
+
+def post_and_verify(spec, output, refs, local):
+    post = load_tool("pr_post")
+    state = load_tool("spec")
+    say("posting")
+    posted_pr = post.post_pr(spec, output, refs, (guard_module(), task_guard_module()), Path.cwd())
+    state.write_state(spec.path, local, posted_pr["number"])
+    failures = verify_with_retry(post, posted_pr, local)
+    if failures:
+        print("\n".join(failures), file=sys.stderr)
+        return 1
+    print(f"{posted_pr['url']}\nhash {len(local)}/{len(local)} ok")
+    return 0
+
+
+def parse_spec(path, chore=False):
+    spec_tool = load_tool("spec")
+    try:
+        return spec_tool.parse(Path(path).resolve(), chore=chore)
+    except spec_tool.SpecError as error:
+        raise Rejected(error.problems) from error
+
+
+def opts_into_full(path):
+    """True when pr.md has an `ab` front-matter key or an `## Evidence` section (writing them opts into the full path)."""
+    rows = Path(path).read_text().splitlines()
+    end = next((index for index, row in enumerate(rows[1:], 1) if row.strip() == "---"), 0) if rows[:1] == ["---"] else 0
+    front = any(re.match(r"ab:", row) for row in rows[1:end])
+    return front or any(re.match(r"## Evidence\s*$", row) for row in rows[end:])
+
+
+def chore_mode(path):
+    """Chore diff by the evidence guard's own test, and no full-path opt-in in pr.md."""
+    if opts_into_full(path):
+        return False
+    base = load_tool("spec").front_base(path)
+    return bool(guard_module().chore_from_git(["--base", base] if base else [], Path.cwd()))
+
+
+@contextlib.contextmanager
+def locked_output(spec):
+    output = spec.path.parent / OUT_NAME
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"pr-evidence: another run owns {output}") from error
+        yield output
+
+
+def create(options):
+    path = Path(options.spec).resolve()
+    chore = chore_mode(path)
+    spec = parse_spec(path, chore)
+    (check_chore if chore else check_spec)(spec)
+    names = present_keys(spec.manifest) if chore else None
+    with locked_output(spec) as output:
+        if chore:
+            build_chore(spec, output)
+            inspection, refs = None, []
+        else:
+            inspection, refs = build(spec, output)
+    hashes = local_hashes(spec, output, names)
+    load_tool("spec").write_state(spec.path, hashes, spec.pr_number)
+    if options.dry_run:
+        print((f"inspect {inspection}\n" if inspection else "") + f"hash {len(hashes)} written")
+        return 0
+    return post_and_verify(spec, output, refs, hashes)
+
+
+def render(options):
+    """Derive and render both architecture specs, then print the inspection image path."""
+    spec = parse_spec(options.spec, chore=True)
+    report = Report(spec)
+    architecture_problems(spec, report)
+    if report.items:
+        raise Rejected(report.lines())
+    with locked_output(spec) as output:
+        specs = {name: Path(source) for name, source in spec.manifest["architecture"].items()}
+        rendered, previews = render_architecture(Pipeline(output), specs)
+        identical_render_problem(spec, rendered)
+        sheet = build_inspection(output, inspection_panels(previews, [], False))
+    print(f"inspect {sheet}")
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="pr-evidence", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    creator = commands.add_parser("create", help="Build evidence, create or edit the PR, verify the posted body by hash.")
+    creator.add_argument("spec", type=Path, metavar="PR.md")
+    creator.add_argument("--dry-run", action="store_true", help="Build and hash locally; do not call gh.")
+    creator.add_argument("-v", "--verbose", action="store_true", help="Progress lines on stderr.")
+    renderer = commands.add_parser("render", help="Render the before/after architecture diagrams only; print the inspection image.")
+    renderer.add_argument("spec", type=Path, metavar="PR.md")
+    renderer.add_argument("-v", "--verbose", action="store_true", help="Progress lines on stderr.")
+    return parser
+
+
+def main(argv=None):
+    options = build_parser().parse_args(argv)
+    OPTIONS["verbose"] = options.verbose
+    try:
+        return (create if options.command == "create" else render)(options)
+    except Rejected as error:
+        print(error, file=sys.stderr)
+        return 2
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    finally:
+        OPTIONS["verbose"] = False
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

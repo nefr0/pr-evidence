@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""Require screenshots, rendered architecture diagrams, measured change-level results, and bulleted PR sections.
+
+Runs as a PreToolUse hook (Claude Code, Codex) or from other agent tool-call wrappers via `check`.
+This is a workflow guard, not a sandbox or a substitute for reviewing screenshots.
+"""
+import html
+import json
+import io
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from collections import namedtuple
+from pathlib import Path
+from urllib.parse import urlparse
+
+REASON = (
+    "Blocked: every PR requires visual evidence, rendered before/after HTML architecture diagrams, "
+    "measured change-level A/B results, and bulleted What, Why, and How sections, including drafts and non-UI changes. "
+    "Capture and inspect the changed behavior (or terminal validation for backend/docs), "
+    "publish the screenshot at a reviewer-accessible HTTPS URL, and embed it in the PR body "
+    "under '## Screenshot evidence' with a bullet explaining what it proves. "
+    "Include '## A/B results' with Method, Scenario, Protocol, Baseline, Candidate, Result, Quality, Source, and Limitations bullets. "
+    "Add '## Architecture before' and '## Architecture after', each containing only embedded HTTPS diagram images, without captions, prose, source, or standalone links. "
+    "Render JSON specs with bin/pr-architecture before publishing; keep specs out of the PR body. "
+    "Use short unordered bullets in every section; no standalone paragraphs. "
+    "Declare Evidence type: static or motion in a bullet. Layout shifts, scrolling, flicker, animations, "
+    "and other behavior over time require motion evidence with an actual animated GIF. "
+    "Generate the body instead of writing it by hand: cp config/pr-evidence-example.md pr.md, "
+    "fill it as skills/pr-evidence/SKILL.md says, then pr-evidence create pr.md (gh pr create/edit needs --body-file <existing-file>); then retry. "
+    "Do not bypass this guard with APIs, scripts, or other tools."
+)
+SECTIONS = ("What", "Why", "How", "A/B results", "Architecture before", "Architecture after", "Screenshot evidence")
+WRAPPERS = {"rtk", "proxy", "bypass", "command", "exec", "env", "sudo", "time", "nohup"}
+SHELLS = {"sh", "bash", "zsh", "dash"}
+VALIDATOR = Path(__file__).resolve().parent.parent / "tools" / "pr-validation" / "validate.mjs"
+MAX_GIF_BYTES = 10 * 1024 * 1024
+
+
+def public_https_url(url):
+    """Only fetch public HTTPS media, including each redirect destination."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("GIF evidence must use a public HTTPS URL.")
+    import ipaddress  # lazy: only reached when a GIF URL is fetched
+    import socket
+    addresses = socket.getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+    if not addresses or any(not ipaddress.ip_address(address[4][0]).is_global for address in addresses):
+        raise ValueError("GIF evidence must use a public HTTPS URL.")
+
+
+def public_redirects():
+    from urllib.request import HTTPRedirectHandler  # lazy: urllib.request costs ~100 ms at import
+
+    class PublicRedirects(HTTPRedirectHandler):
+        def redirect_request(self, request, response, code, message, headers, newurl):
+            public_https_url(newurl)
+            return super().redirect_request(request, response, code, message, headers, newurl)
+
+    return PublicRedirects()
+
+
+def fetch_gif(url):
+    """Download bounded media without credentials or relying on filename extensions."""
+    public_https_url(url)
+    from urllib.request import Request, build_opener
+    request = Request(url, headers={"User-Agent": "PR-evidence-validator", "Accept": "image/gif"})
+    deadline = time.monotonic() + 3
+    with build_opener(public_redirects()).open(request, timeout=2) as response:
+        chunks, size = [], 0
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError("GIF download timed out.")
+            chunk = response.read(min(65536, MAX_GIF_BYTES + 1 - size))
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > MAX_GIF_BYTES:
+                raise ValueError("GIF evidence exceeds 10 MiB; trim the recording without removing the behavior being demonstrated.")
+
+
+ATTACHMENT_RE = re.compile(r"^https://github\.com/user-attachments/assets/([0-9a-f-]{36})")
+SIGNED_HOST = "private-user-images.githubusercontent.com"
+FULL_JSON = "Accept: application/vnd.github.full+json"
+
+
+def fetch_signed_gif(url):
+    """Download a signed private-attachment URL; only GitHub's private image host is allowed."""
+    if urlparse(url).hostname != SIGNED_HOST:
+        raise ValueError("Signed GIF evidence must come from GitHub's private image host.")
+    return fetch_gif(url)
+
+
+def signed_url_for(body_html, uuid):
+    """Return the private-image img src for an attachment uuid, or None."""
+    for src in re.findall(r"<img\b[^>]*?\bsrc=\"([^\"]+)\"", body_html or "", re.I):
+        src = html.unescape(src)
+        if uuid in src and urlparse(src).hostname == SIGNED_HOST:
+            return src
+    return None
+
+
+def pr_body_html(selector, globals_, cwd, args):
+    """Fetch the rendered PR body (signed image URLs) for the PR a merge targets; '' on any failure."""
+    repo = flag(list(args), "--repo", "-R")
+    if repo:
+        globals_ = [*globals_, "--repo", repo]
+    env = {**os.environ, "GH_PROMPT_DISABLED": "1"}
+    try:
+        view = subprocess.run(["gh", *globals_, "pr", "view", *selector, "--json", "number,url"],
+                              cwd=cwd, capture_output=True, text=True, timeout=6, env=env)
+        found = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)", json.loads(view.stdout)["url"])
+        if view.returncode != 0 or not found:
+            return ""
+        api = subprocess.run(["gh", "api", f"repos/{found[1]}/pulls/{found[2]}", "-H", FULL_JSON],
+                             cwd=cwd, capture_output=True, text=True, timeout=8, env=env)
+        return json.loads(api.stdout).get("body_html") or "" if api.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def merge_loader(selector, globals_, cwd, args):
+    """Anonymous fetch first; on failure use the PR's signed private-image URL (body_html fetched once)."""
+    cache = {}
+
+    def load(url):
+        try:
+            return fetch_gif(url)
+        except Exception:
+            match = ATTACHMENT_RE.match(url)
+            if not match:
+                raise
+            if "html" not in cache:
+                cache["html"] = pr_body_html(selector, globals_, cwd, args)
+            signed = signed_url_for(cache["html"], match[1])
+            if not signed:
+                raise
+            return fetch_signed_gif(signed)
+    return load
+
+
+def validate_motion(images, loader=None):
+    """Require a real animated GIF; a renamed PNG or single-frame GIF is insufficient.
+
+    loader maps an image URL to bytes; local attach refs pass a dictionary lookup instead of a download.
+    """
+    loader = loader or fetch_gif
+    try:
+        from PIL import Image
+    except ImportError:
+        return "Blocked: Pillow is required to verify animated GIF evidence."
+    for url in images[:3]:
+        try:
+            with Image.open(io.BytesIO(loader(url))) as image:
+                if image.format == "GIF" and image.n_frames >= 2:
+                    image.seek(1)
+                    image.load()
+                    return None
+        except Exception:
+            continue
+    return "Blocked: motion evidence needs an accessible animated GIF with at least 2 frames, at most 10 MiB. Static images, videos, renamed files, and inaccessible URLs do not satisfy this requirement."
+
+
+LOCAL_IMAGE_RE = re.compile(r"(!\[[^\]\n]*\]\(\s*)<?([^\s)>]+)>?((?:\s+\"[^\"]*\")?\s*\))")
+LOCAL_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+LOCAL_URL_PREFIX = "https://github.com/user-attachments/assets/local-"
+
+
+def is_local_ref(ref):
+    """A relative path with an image suffix; URLs, absolute paths and parent escapes are not local refs."""
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", ref) or ref.startswith(("/", "~", "#")):
+        return False
+    return ref.lower().endswith(LOCAL_SUFFIXES)
+
+
+def attach_matches(ref, base_dir, attached, cwd):
+    """Match rule: same absolute path (ref vs body dir, attach vs cwd) or same normalized path string."""
+    target = os.path.normpath(os.path.join(base_dir, ref))
+    for item in attached:
+        if os.path.normpath(os.path.join(cwd, item)) == target or os.path.normpath(item) == os.path.normpath(ref):
+            return True
+    return False
+
+
+def check_local_ref(ref, base_dir, attached, cwd):
+    """Return an error for one local ref: escaping the body dir, missing file, or no matching --attach."""
+    path = os.path.normpath(os.path.join(base_dir, ref))
+    if path != base_dir and not path.startswith(base_dir + os.sep):
+        return f"Blocked: local image {ref} must be inside the body file directory."
+    if not os.path.isfile(path):
+        return f"Blocked: local image {ref} does not exist next to the body file."
+    if attached is not None and not attach_matches(ref, base_dir, attached, cwd):
+        return f"Blocked: local image {ref} has no matching --attach argument; add --attach {ref}."
+    return None
+
+
+def localize_body(body, base_dir, attached=None, cwd=None):
+    """Swap local image refs for stand-in HTTPS URLs so the shared validator runs unchanged.
+
+    Returns (body, url_to_path, error). attached=None skips the --attach requirement.
+    """
+    base_dir = os.path.abspath(base_dir)
+    cwd = os.path.abspath(cwd or base_dir)
+    found = {}
+
+    def swap(match):
+        ref = match[2]
+        if not is_local_ref(ref):
+            return match[0]
+        problem = check_local_ref(ref, base_dir, attached, cwd)
+        if problem:
+            raise ValueError(problem)
+        path = os.path.normpath(os.path.join(base_dir, ref))
+        url = next((u for u, p in found.items() if p == path), f"{LOCAL_URL_PREFIX}{len(found)}-{os.path.basename(path)}")
+        found[url] = path
+        return match[1] + url + match[3]
+
+    try:
+        return LOCAL_IMAGE_RE.sub(swap, body), found, None
+    except ValueError as error:
+        return body, found, str(error)
+
+
+def validate_body(body, base_dir=None, attached=None, cwd=None, loader=None):
+    """Check visual evidence, rendered architecture embeds, and PR structure.
+
+    base_dir enables relative local image refs (for gh --attach); attached lists the --attach paths to require.
+    """
+    local = {}
+    if base_dir is not None and isinstance(body, str):
+        body, local, problem = localize_body(body, base_dir, attached, cwd)
+        if problem:
+            return problem
+    if not has_evidence(body):
+        return missing_sections(body) + REASON
+    try:
+        result = subprocess.run(
+            ["node", str(VALIDATOR)], input=body, capture_output=True, text=True, timeout=6,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "Blocked: PR validator unavailable or timed out. Fix it before retrying. " + REASON
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()[:900]
+        return f"Blocked: PR validation failed: {detail}\n{missing_sections(body)}{REASON}"
+    return check_evidence_type(result.stdout, local, loader)
+
+
+def missing_sections(body):
+    """Name each required heading the body lacks, as its own line before REASON."""
+    headings = {match.lower() for match in re.findall(r"^#{1,6}\s+(.+?)\s*#*\s*$", body if isinstance(body, str) else "", re.M)}
+    missing = [f"## {name}" for name in SECTIONS if name.lower() not in headings]
+    return f"Blocked: missing sections: {', '.join(missing)}\n" if missing else ""
+
+
+def check_evidence_type(output, local, loader=None):
+    try:
+        evidence = json.loads(output)
+        if evidence["evidenceType"] == "motion":
+            if not local and loader is None:
+                return validate_motion(evidence["images"])
+            remote = loader or fetch_gif
+            return validate_motion(evidence["images"], lambda url: Path(local[url]).read_bytes() if url in local else remote(url))
+        if evidence["evidenceType"] != "static":
+            raise ValueError("Unknown evidence type.")
+    except (ValueError, KeyError, TypeError):
+        return "Blocked: PR validator returned invalid evidence metadata."
+    return None
+
+
+def has_evidence(body):
+    """Require an actual embedded HTTPS image, outside comments and code examples."""
+    if not isinstance(body, str):
+        return False
+    body = re.sub(r"<!--[\s\S]*?-->|```[\s\S]*?```|~~~[\s\S]*?~~~", "", body)
+    body = re.sub(r"(`+)[\s\S]*?\1", "", body)
+    section = re.search(r"^#{1,6}\s+Screenshot evidence\s*\n(.*?)(?=^#{1,6}\s|\Z)", body, re.I | re.M | re.S)
+    if not section:
+        return False
+    content = section[1]
+    urls = re.findall(r"!\[[^\]\n]+\]\(\s*<?(https://[^\s)>]+)>?(?:\s+\"[^\"]*\")?\s*\)", content)
+    urls += re.findall(r"<img\b[^>]*\bsrc=[\"'](https://[^\"']+)[\"'][^>]*>", content, re.I)
+    for url in urls:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if (host and host not in {"localhost", "127.0.0.1", "::1", "example.com", "example.org", "example.net"}
+                and not host.endswith((".localhost", ".example", ".invalid", ".test"))
+                and parsed.path not in {"", "/"}
+                and not re.search(r"placeholder|replace[-_]?me|your[-_](?:image|screenshot)", url, re.I)):
+            # The caption must explain the evidence beyond the image's alt text.
+            caption = re.sub(r"!\[[^\]]*\]\([^\n]*\)|<img\b[^>]*>", "", content, flags=re.I).strip()
+            if len(caption) >= 10:
+                return True
+    return False
+
+
+def flag(args, *names):
+    for i, value in enumerate(args):
+        for name in names:
+            if value == name:
+                return args[i + 1] if i + 1 < len(args) else ""
+            if value.startswith(name + "="):
+                return value[len(name) + 1:]
+    return None
+
+
+def body_from(args, cwd):
+    """Return (body text, directory used to resolve its relative image refs)."""
+    body = flag(args, "--body", "-b")
+    if body is not None:
+        return body, cwd
+    filename = flag(args, "--body-file", "-F")
+    if not filename or filename == "-" or "$" in filename or "`" in filename:
+        return None, cwd
+    path = Path(cwd) / os.path.expanduser(filename)
+    try:
+        return path.read_text(), str(path.parent)
+    except (OSError, UnicodeError):
+        return None, cwd
+
+
+def attach_args(args):
+    """Collect --attach values (separate or =form), dropping the optional #alt suffix."""
+    values = []
+    for i, item in enumerate(args):
+        if item == "--attach" and i + 1 < len(args):
+            values.append(args[i + 1].split("#", 1)[0])
+        elif item.startswith("--attach="):
+            values.append(item[len("--attach="):].split("#", 1)[0])
+    return values
+
+
+def validate_gh_body(args, cwd):
+    body, base_dir = body_from(args, cwd)
+    return validate_body(body, base_dir, attach_args(args), cwd)
+
+
+def gh_operation(words):
+    """Extract gh globals separately so merge lookups use the same repository."""
+    globals_ = []
+    words = list(words[1:])
+    while words and words[0].startswith("-"):
+        item = words.pop(0)
+        if item in {"-R", "--repo", "--hostname"} and words:
+            globals_.extend([item, words.pop(0)])
+        elif item.startswith(("--repo=", "--hostname=")):
+            globals_.append(item)
+        else:
+            return [], [], []
+    return words[:2], words[2:], globals_
+
+
+def existing_body(args, globals_, cwd):
+    selector = []
+    skip = False
+    for item in args:
+        if skip:
+            skip = False
+            continue
+        if item in {"-R", "--repo", "--match-head-commit", "--author-email", "--subject", "-t", "-b", "--body", "-F", "--body-file"}:
+            skip = True
+        elif not item.startswith("-"):
+            selector = [item]
+            break
+    repo = flag(args, "--repo", "-R")
+    if repo:
+        globals_ = [*globals_, "--repo", repo]
+    try:
+        result = subprocess.run(
+            ["gh", *globals_, "pr", "view", *selector, "--json", "body"], cwd=cwd,
+            capture_output=True, text=True, timeout=6,
+            env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+        )
+        return json.loads(result.stdout).get("body") if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+DOC_RE = re.compile(r"(?:\.(?:md|mdx)$|^docs/)", re.I)
+TEST_RE = re.compile(r"(?:^|/)(?:tests?|__tests__)/|\.(?:test|spec)\.[^/]+$", re.I)
+CHORE_LINES = 100
+
+
+def is_chore(files, changed):
+    """Chore = docs-only, tests-only, or fewer than CHORE_LINES changed lines (+ and - together)."""
+    if not files:
+        return False
+    if all(DOC_RE.search(f) for f in files) or all(TEST_RE.search(f) for f in files):
+        return True
+    return changed < CHORE_LINES
+
+
+def chore_from_gh(selector, globals_, cwd, args=()):
+    repo = flag(list(args), "--repo", "-R")
+    if repo:
+        globals_ = [*globals_, "--repo", repo]
+    try:
+        result = subprocess.run(
+            ["gh", *globals_, "pr", "view", *selector, "--json", "files"], cwd=cwd,
+            capture_output=True, text=True, timeout=8, env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+        )
+        files = json.loads(result.stdout)["files"] if result.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return False
+    return is_chore([f["path"] for f in files], sum(f.get("additions", 0) + f.get("deletions", 0) for f in files))
+
+
+def chore_from_git(args, cwd):
+    base = flag(args, "--base", "-B")
+    for ref in ([f"origin/{base}", base] if base else ["origin/HEAD", "origin/main", "origin/master"]):
+        try:
+            result = subprocess.run(["git", "diff", "--numstat", f"{ref}...HEAD"], cwd=cwd, capture_output=True, text=True, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if result.returncode == 0:
+            rows = [line.split("\t") for line in result.stdout.splitlines() if line.count("\t") >= 2]
+            changed = sum(int(r[0]) + int(r[1]) for r in rows if r[0].isdigit() and r[1].isdigit())
+            binary = any(not (r[0].isdigit() and r[1].isdigit()) for r in rows)
+            return is_chore([r[2] for r in rows], CHORE_LINES if binary else changed)
+    return False
+
+
+def pr_selector(args):
+    skip = False
+    for item in args:
+        if skip:
+            skip = False
+        elif item in {"-R", "--repo", "--match-head-commit", "--author-email", "--subject", "-t", "-b", "--body", "-F", "--body-file"}:
+            skip = True
+        elif not item.startswith("-"):
+            return [item]
+    return []
+
+
+def check_gh(words, cwd, repo_cwd=None):
+    operation, args, globals_ = gh_operation(words)
+    if any(a in {"--help", "-h"} for a in args):
+        return None
+    if operation in (["pr", "create"], ["pr", "edit"]):
+        changes_body = any(a in {"-b", "--body", "-F", "--body-file"} or a.startswith(("--body=", "--body-file=")) for a in args)
+        if operation[1] == "create" or changes_body:
+            if operation[1] == "create" and chore_from_git(args, repo_cwd or cwd):
+                return None
+            if operation[1] == "edit" and chore_from_gh(pr_selector(args), globals_, cwd, args):
+                return None
+            return validate_gh_body(args, cwd)
+    if operation == ["pr", "merge"]:
+        if chore_from_gh(pr_selector(args), globals_, cwd, args):
+            return None
+        loader = merge_loader(pr_selector(args), globals_, cwd, args)
+        return validate_body(existing_body(args, globals_, cwd), loader=loader)
+    if operation and operation[0] == "api":
+        api_args = words[words.index("api") + 1:]
+        mutation = flag(api_args, "-X", "--method")
+        mutation = mutation.upper() not in {"GET", "HEAD", "OPTIONS"} if mutation else any(a.startswith(("-f", "-F", "--field", "--raw-field", "--input")) for a in api_args)
+        endpoints = [a.rstrip("/") for a in api_args if not a.startswith("-")]
+        pr_endpoint = any(re.search(r"(?:^|/)(?:pulls(?:/\d+(?:/merge)?)?|issues/\d+)$", a) for a in endpoints)
+        graphql = "graphql" in endpoints
+        query = next((a[6:] for a in api_args if a.startswith("query=")), "")
+        graphql_read = bool(re.match(r"\s*(?:query\b|\{)", query))
+        if mutation and (pr_endpoint or (graphql and not graphql_read)):
+            return "Blocked: use gh pr create/edit/merge so the screenshot evidence guard can validate the PR. " + REASON
+    return None
+
+
+def check(cwd, command, depth=0, repo_cwd=None):
+    if not isinstance(command, str) or not re.search(r"\bgh\b", command):
+        return None
+    if depth > 4:
+        return REASON
+    cwd = os.path.abspath(os.path.expanduser(cwd or os.getcwd()))
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        lexer.commenters = ""  # "#" inside words (--attach file#alt) is literal in a shell
+        tokens = list(lexer)
+    except ValueError:
+        return REASON if re.search(r"\b(?:create|edit|merge)\b", command) else None
+    segments, segment = [], []
+    for token in tokens + [";"]:
+        if token and all(c in ";&|()\n" for c in token):
+            if segment:
+                segments.append(segment)
+            segment = []
+        else:
+            segment.append(token)
+    for words in segments:
+        while words:
+            if re.match(r"^[A-Za-z_]\w*=", words[0]):
+                words = words[1:]
+            elif os.path.basename(words[0]) in WRAPPERS:
+                words = words[1:]
+                while words and words[0].startswith("-"):
+                    option = words.pop(0)
+                    if option in {"-u", "--user", "-g", "--group", "--unset", "-C", "--chdir"} and words:
+                        words.pop(0)
+            else:
+                break
+        if not words:
+            continue
+        executable = os.path.basename(words[0])
+        if executable == "timeout" and len(words) > 2:
+            reason = check(cwd, shlex.join(words[2:]), depth + 1, repo_cwd)
+            if reason:
+                return reason
+        if executable == "cd" and len(words) > 1:
+            cwd = os.path.abspath(os.path.join(cwd, os.path.expanduser(words[-1])))
+        elif executable in SHELLS and any(a in {"-c", "-lc", "-ic"} for a in words[1:]):
+            index = next(i for i, a in enumerate(words) if a in {"-c", "-lc", "-ic"})
+            if index + 1 < len(words):
+                reason = check(cwd, words[index + 1], depth + 1, repo_cwd)
+                if reason:
+                    return reason
+        elif executable == "gh":
+            reason = check_gh(words, cwd, repo_cwd)
+            if reason:
+                return reason
+    return None
+
+
+Decision = namedtuple("Decision", "kind reason")  # kind: deny | context
+GATE = re.compile(r"gh")  # raw-payload prefilter (see bin/guard)
+EVENTS = ("PreToolUse",)
+TOOLS = ("Bash",)
+FAIL_CLOSED = True  # a crash denies the run (exit 2 and a stderr message), see the __main__ block
+
+
+def evaluate(payload):
+    """Return a deny Decision when a gh PR command lacks evidence, else None. Raises on a broken payload."""
+    input_ = payload.get("tool_input") or {}
+    command = input_.get("command", input_.get("cmd"))
+    if isinstance(command, list):
+        command = shlex.join(str(c) for c in command)
+    reason = check(input_.get("workdir") or input_.get("cwd") or payload.get("cwd"), command)
+    return Decision("deny", reason) if reason else None
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "validate-body":
+        body_path = Path(sys.argv[2]).resolve()
+        reason = validate_body(body_path.read_text(), str(body_path.parent))
+        print(reason or "PR screenshots, measured-result structure, bulleted sections, and rendered diagrams validated.")
+        return 2 if reason else 0
+    if len(sys.argv) >= 4 and sys.argv[1] == "check":
+        reason = check(sys.argv[2], sys.argv[3])
+        if reason:
+            print(reason)
+            return 2
+        return 0
+    if sys.argv[1:] not in ([], ["hook"]):
+        print("usage: pr-evidence-guard validate-body <file> | check <cwd> <command> | hook (PreToolUse JSON on stdin)")
+        return 0 if sys.argv[1:] in (["-h"], ["--help"]) else 2
+    decision = evaluate(json.load(sys.stdin))
+    if decision:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": decision.reason}}))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        print("Screenshot evidence guard failed; retry after fixing the guard.", file=sys.stderr)
+        sys.exit(2)

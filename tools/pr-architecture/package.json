@@ -1,0 +1,12 @@
+{
+  "name": "pr-evidence",
+  "private": true,
+  "type": "module",
+  "description": "Render PR before/after architecture diagrams from JSON specs as HTML and PNG.",
+  "dependencies": {
+    "@fontsource/inter": "5.2.8",
+    "libavoid-js": "^0.5.0-beta.5",
+    "lucide-static": "1.60.0",
+    "playwright-core": "1.64.1"
+  }
+}

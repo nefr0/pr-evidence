@@ -1,0 +1,117 @@
+{
+  "title": "PR evidence pipeline",
+  "subtitle": "Agents publish pull requests through a shared evidence guard",
+  "items": [
+    {
+      "group": "Agent providers",
+      "border": "solid",
+      "color": "indigo",
+      "icon": "bot",
+      "items": [
+        {
+          "id": "claude",
+          "label": "Claude Code",
+          "tech": "PreToolUse hook",
+          "icon": "sparkles",
+          "color": "orange"
+        },
+        {
+          "id": "codex",
+          "label": "Codex",
+          "tech": "PreToolUse hook",
+          "icon": "terminal",
+          "color": "slate"
+        },
+        {
+          "id": "pi",
+          "label": "Pi",
+          "tech": "tool_call extension",
+          "icon": "puzzle",
+          "color": "purple"
+        }
+      ]
+    },
+    {
+      "group": "PR tooling",
+      "sub": "bin/ and tools/",
+      "border": "dashed",
+      "color": "blue",
+      "icon": "wrench",
+      "items": [
+        {
+          "id": "renderer",
+          "label": "pr-architecture",
+          "tech": "Python + Playwright",
+          "desc": "Renders JSON specs as HTML, checks layout, exports PNG",
+          "icon": "workflow",
+          "color": "blue",
+          "status": "modified",
+          "step": 1
+        },
+        {
+          "id": "html",
+          "label": "HTML template",
+          "tech": "Flexbox + SVG wires",
+          "desc": "Lucide icons, boundaries, numbered steps",
+          "icon": "layout-template",
+          "color": "cyan",
+          "status": "added"
+        },
+        {
+          "id": "guard",
+          "label": "pr-evidence-guard",
+          "tech": "Python",
+          "desc": "Blocks PRs missing evidence",
+          "icon": "shield-check",
+          "color": "teal",
+          "step": 2
+        }
+      ]
+    },
+    {
+      "group": "GitHub",
+      "border": "solid",
+      "color": "slate",
+      "icon": "git-branch",
+      "items": [
+        {
+          "id": "pr",
+          "label": "Pull request",
+          "tech": "gh pr create / edit",
+          "desc": "Diagram-only architecture sections",
+          "icon": "git-pull-request",
+          "color": "pink",
+          "step": 3
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "claude",
+      "to": "guard",
+      "label": "gh pr"
+    },
+    {
+      "from": "codex",
+      "to": "guard",
+      "label": "gh pr"
+    },
+    {
+      "from": "pi",
+      "to": "guard",
+      "label": "gh pr"
+    },
+    {
+      "from": "renderer",
+      "to": "html",
+      "label": "Render + capture",
+      "status": "added"
+    },
+    {
+      "from": "guard",
+      "to": "pr",
+      "label": "Validated body"
+    }
+  ]
+}
