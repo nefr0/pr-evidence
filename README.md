@@ -95,4 +95,6 @@ The tests render real diagrams in headless Chromium, so a full run takes several
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+Licensed under [MITNC-1.0](LICENSE) (MIT + NO CLAUDE License).
